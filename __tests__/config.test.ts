@@ -1,11 +1,12 @@
-import {afterEach, describe, expect, test, vi} from "vitest"
 import {resolve} from "node:path"
+import {afterEach, describe, expect, test, vi} from "vitest"
 
 vi.mock("@actions/core", () => ({
   getInput: vi.fn().mockReturnValue(""),
   getBooleanInput: vi.fn().mockReturnValue(false),
   getMultilineInput: vi.fn().mockReturnValue([]),
   setFailed: vi.fn(),
+  warning: vi.fn(),
 }))
 
 const mockContext = vi.hoisted(() => ({
@@ -29,20 +30,25 @@ afterEach(() => {
   mockGlobCreate.mockReset()
 })
 
-async function loadConfig(
-  setup?: (mocks: {core: typeof import("@actions/core")}) => void,
-) {
-  vi.resetModules()
+async function loadConfig(setup?: (mocks: {core: typeof import("@actions/core")}) => void) {
   const core = await import("@actions/core")
-  // vi.resetModules clears the config module cache but not mock instances,
-  // so reset core back to default values before each test.
+  // Reset core back to default values before each test.
   vi.mocked(core.getInput).mockReturnValue("")
   vi.mocked(core.getBooleanInput).mockReturnValue(false)
   vi.mocked(core.getMultilineInput).mockReturnValue([])
   setup?.({core})
-  const config = await import("../src/config")
-  return {config, core}
+  const {getBody, getConfig} = await import("../src/config")
+  return {config: {...getConfig(), getBody}, core}
 }
+
+test("getConfig reads inputs when called, not when the module is imported", async () => {
+  const core = await import("@actions/core")
+  const {getConfig} = await import("../src/config")
+  vi.mocked(core.getInput).mockImplementation(name => (name === "header" ? "first" : ""))
+  expect(getConfig().header).toBe("first")
+  vi.mocked(core.getInput).mockImplementation(name => (name === "header" ? "second" : ""))
+  expect(getConfig().header).toBe("second")
+})
 
 describe("pullRequestNumber", () => {
   test("number_force takes highest priority", async () => {
@@ -133,7 +139,9 @@ test("hideAndRecreate", async () => {
 
 test("hideClassify", async () => {
   const {config} = await loadConfig(({core}) => {
-    vi.mocked(core.getInput).mockImplementation(name => (name === "hide_classify" ? "OFF_TOPIC" : ""))
+    vi.mocked(core.getInput).mockImplementation(name =>
+      name === "hide_classify" ? "OFF_TOPIC" : "",
+    )
   })
   expect(config.hideClassify).toBe("OFF_TOPIC")
 })
@@ -201,14 +209,15 @@ describe("getBody", () => {
     vi.mocked(core.getMultilineInput).mockReturnValue(["__tests__/assets/not_exists"])
     mockGlobCreate.mockResolvedValue({glob: vi.fn().mockResolvedValue([])})
     expect(await config.getBody()).toBe("")
+    expect(core.warning).toHaveBeenCalledWith("No files matched path: __tests__/assets/not_exists")
   })
 
-  test("returns empty string and calls setFailed when glob throws", async () => {
+  test("rejects without calling setFailed when glob throws", async () => {
     const {config, core} = await loadConfig()
     vi.mocked(core.getMultilineInput).mockReturnValue(["__tests__/assets/result"])
     mockGlobCreate.mockRejectedValue(new Error("glob error"))
-    expect(await config.getBody()).toBe("")
-    expect(core.setFailed).toHaveBeenCalledWith("glob error")
+    await expect(config.getBody()).rejects.toThrow("glob error")
+    expect(core.setFailed).not.toHaveBeenCalled()
   })
 
   test("embeds file content in message when {{{content}}} placeholder is used", async () => {
@@ -237,6 +246,19 @@ describe("getBody", () => {
     expect(await config.getBody()).toBe("hi there\n\n---\n{{{content}}}")
   })
 
+  test("inserts file content literally even when it contains $ replacement patterns", async () => {
+    const {config, core} = await loadConfig()
+    vi.mocked(core.getMultilineInput).mockReturnValue(["__tests__/assets/dollar"])
+    vi.mocked(core.getInput).mockImplementation(name => {
+      if (name === "message") return "A {{{content}}} B"
+      return ""
+    })
+    mockGlobCreate.mockResolvedValue({
+      glob: vi.fn().mockResolvedValue([resolve("__tests__/assets/dollar")]),
+    })
+    expect(await config.getBody()).toBe("A cost: $& and $$5 and $`\n B")
+  })
+
   test("uses message as body when path is provided but message has no {{{content}}} placeholder", async () => {
     const {config, core} = await loadConfig()
     vi.mocked(core.getMultilineInput).mockReturnValue(["__tests__/assets/result"])
@@ -248,6 +270,9 @@ describe("getBody", () => {
       glob: vi.fn().mockResolvedValue([resolve("__tests__/assets/result")]),
     })
     expect(await config.getBody()).toBe("no placeholder here")
+    expect(core.warning).toHaveBeenCalledWith(
+      "message does not contain the {{{content}}} placeholder, so the content of path is ignored",
+    )
   })
 
   test("embeds multiple files content in message when {{{content}}} placeholder is used", async () => {
